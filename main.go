@@ -20,6 +20,12 @@ import (
 
 const defaultBaseURL = "https://bot.hennos.app"
 
+const (
+	colorGreen = "\033[32m"
+	colorCyan  = "\033[36m"
+	colorReset = "\033[0m"
+)
+
 type Config struct {
 	SessionID string `json:"sessionId"`
 	Author    string `json:"author"`
@@ -30,6 +36,13 @@ type sseEvent struct {
 	Event   string `json:"event,omitempty"`
 	Role    string `json:"role,omitempty"`
 	Content string `json:"content,omitempty"`
+}
+
+type historyMessage struct {
+	Content string `json:"content"`
+	Role    string `json:"role"`
+	User    string `json:"user"`
+	Date    string `json:"date"`
 }
 
 func newUUID() string {
@@ -149,6 +162,44 @@ func postMessage(baseURL, sessionID, author, message string) error {
 	return nil
 }
 
+func fetchHistory(baseURL, sessionID string) ([]historyMessage, error) {
+	url := fmt.Sprintf("%s/hennos/conversation/%s", baseURL, sessionID)
+	resp, err := http.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("server %d", resp.StatusCode)
+	}
+	var msgs []historyMessage
+	if err := json.NewDecoder(resp.Body).Decode(&msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
+func printHistory(msgs []historyMessage, count int) {
+	start := len(msgs) - count
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(msgs) {
+		return
+	}
+	fmt.Println("--- Recent history ---")
+	for _, m := range msgs[start:] {
+		if m.Role == "user" {
+			fmt.Printf("%s> %s%s\n", colorGreen, m.Content, colorReset)
+		} else {
+			fmt.Printf("%s%s%s\n", colorCyan, m.Content, colorReset)
+		}
+		fmt.Println()
+	}
+	fmt.Println("----------------------")
+	fmt.Println()
+}
+
 func deleteSession(baseURL, sessionID string) {
 	url := fmt.Sprintf("%s/hennos/conversation/%s", baseURL, sessionID)
 	req, err := http.NewRequest(http.MethodDelete, url, nil)
@@ -185,10 +236,6 @@ func main() {
 	}
 	saveConfig(cfg)
 
-	fmt.Printf("Hennos CLI\n")
-	fmt.Printf("Session:  %s\n", cfg.SessionID)
-	fmt.Printf("Commands: /reset  /session  /help  /quit\n\n")
-
 	var (
 		sseCancel context.CancelFunc
 		msgChan   chan sseEvent
@@ -202,9 +249,13 @@ func main() {
 	}
 	startSession()
 
+	if history, err := fetchHistory(cfg.BaseURL, cfg.SessionID); err == nil && len(history) > 0 {
+		printHistory(history, 4)
+	}
+
 	scanner := bufio.NewScanner(os.Stdin)
 	for {
-		fmt.Print("You: ")
+		fmt.Print(colorGreen + "> " + colorReset)
 		if !scanner.Scan() {
 			break
 		}
@@ -245,17 +296,18 @@ func main() {
 			continue
 		}
 
-		fmt.Print("Hennos: ")
+		fmt.Println()
+		fmt.Print(colorCyan)
 	waitLoop:
 		for {
 			select {
 			case event := <-msgChan:
 				if event.Role == "assistant" {
-					fmt.Printf("%s\n\n", event.Content)
+					fmt.Printf("%s%s\n\n", event.Content, colorReset)
 					break waitLoop
 				}
 			case <-time.After(90 * time.Second):
-				fmt.Println("\n[No response — the server may be busy.]")
+				fmt.Printf("%s\n[No response — the server may be busy.]\n", colorReset)
 				break waitLoop
 			}
 		}
