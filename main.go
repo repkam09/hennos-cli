@@ -21,9 +21,10 @@ import (
 const defaultBaseURL = "https://bot.hennos.app"
 
 const (
-	colorGreen = "\033[32m"
-	colorCyan  = "\033[36m"
-	colorReset = "\033[0m"
+	colorGreen  = "\033[32m"
+	colorCyan   = "\033[36m"
+	colorYellow = "\033[33m"
+	colorReset  = "\033[0m"
 )
 
 type Config struct {
@@ -33,9 +34,22 @@ type Config struct {
 }
 
 type sseEvent struct {
-	Event   string `json:"event,omitempty"`
-	Role    string `json:"role,omitempty"`
-	Content string `json:"content,omitempty"`
+	Event    string       `json:"event,omitempty"`
+	Role     string       `json:"role,omitempty"`
+	Content  string       `json:"content,omitempty"`
+	Artifact *sseArtifact `json:"artifact,omitempty"`
+	Status   *sseStatus   `json:"status,omitempty"`
+}
+
+type sseArtifact struct {
+	FilePath    string `json:"filePath"`
+	MimeType    string `json:"mime_type"`
+	Description string `json:"description,omitempty"`
+}
+
+type sseStatus struct {
+	Type    string      `json:"type"`
+	Payload interface{} `json:"payload,omitempty"`
 }
 
 type historyMessage struct {
@@ -297,17 +311,30 @@ func main() {
 		}
 
 		fmt.Println()
-		fmt.Print(colorCyan)
 	waitLoop:
 		for {
 			select {
 			case event := <-msgChan:
-				if event.Role == "assistant" {
-					fmt.Printf("%s%s\n\n", event.Content, colorReset)
+				if event.Artifact != nil {
+					localName := filepath.Base(event.Artifact.FilePath)
+
+					desc := event.Artifact.Description
+					if desc == "" {
+						desc = event.Artifact.MimeType
+					}
+					fmt.Printf("%s[artifact saved: %s — %s]%s\n", colorYellow, localName, desc, colorReset)
+					continue
+				}
+				if event.Status != nil {
+					fmt.Printf("%s[%s]%s\n", colorYellow, event.Status.Type, colorReset)
+					continue
+				}
+				if event.Role == "assistant" && event.Content != "" {
+					fmt.Printf("%s%s%s\n\n", colorCyan, event.Content, colorReset)
 					break waitLoop
 				}
 			case <-time.After(90 * time.Second):
-				fmt.Printf("%s\n[No response — the server may be busy.]\n", colorReset)
+				fmt.Println("[No response — the server may be busy.]")
 				break waitLoop
 			}
 		}
