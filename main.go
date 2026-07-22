@@ -2,15 +2,11 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
-	"log"
-	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -18,7 +14,11 @@ import (
 	"time"
 )
 
-const defaultBaseURL = "https://bot.hennos.app"
+const (
+	defaultBaseURL = "https://api.hennos.app"
+	defaultModel   = "hennos"
+	requestTimeout = 240 * time.Second
+)
 
 const (
 	colorGreen  = "\033[32m"
@@ -28,35 +28,12 @@ const (
 )
 
 type Config struct {
-	SessionID string `json:"sessionId"`
-	Author    string `json:"author"`
-	BaseURL   string `json:"baseUrl"`
-}
-
-type sseEvent struct {
-	Event    string       `json:"event,omitempty"`
-	Role     string       `json:"role,omitempty"`
-	Content  string       `json:"content,omitempty"`
-	Artifact *sseArtifact `json:"artifact,omitempty"`
-	Status   *sseStatus   `json:"status,omitempty"`
-}
-
-type sseArtifact struct {
-	FilePath    string `json:"filePath"`
-	MimeType    string `json:"mime_type"`
-	Description string `json:"description,omitempty"`
-}
-
-type sseStatus struct {
-	Type    string      `json:"type"`
-	Payload interface{} `json:"payload,omitempty"`
-}
-
-type historyMessage struct {
-	Content string `json:"content"`
-	Role    string `json:"role"`
-	User    string `json:"user"`
-	Date    string `json:"date"`
+	SessionID   string `json:"sessionId"`
+	Author      string `json:"author"`
+	BaseURL     string `json:"baseUrl"`
+	APIKey      string `json:"apiKey,omitempty"`
+	Model       string `json:"model"`
+	BraveAPIKey string `json:"braveApiKey,omitempty"`
 }
 
 func newUUID() string {
@@ -76,12 +53,26 @@ func osUsername() string {
 	return u.Username
 }
 
-func configPath() string {
+func configDir() string {
+	if exe, err := os.Executable(); err == nil {
+		local := filepath.Join(filepath.Dir(exe), "config.json")
+		if _, err := os.Stat(local); err == nil {
+			return filepath.Dir(exe)
+		}
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "config.json"
+		return "."
 	}
-	return filepath.Join(home, ".config", "hennos-cli", "config.json")
+	return filepath.Join(home, ".config", "hennos-cli")
+}
+
+func configPath() string {
+	return filepath.Join(configDir(), "config.json")
+}
+
+func historyPath(sessionID string) string {
+	return filepath.Join(configDir(), "history", sessionID+".json")
 }
 
 func loadConfig() *Config {
@@ -103,106 +94,45 @@ func saveConfig(cfg *Config) {
 	os.WriteFile(p, data, 0644)
 }
 
-// readSSE connects to the SSE stream and forwards events to ch until the
-// connection closes or ctx is cancelled.
-func readSSE(ctx context.Context, baseURL, sessionID string, ch chan<- sseEvent) error {
-	url := fmt.Sprintf("%s/hennos/conversation/%s/stream", baseURL, sessionID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func loadHistory(sessionID string) []Message {
+	data, err := os.ReadFile(historyPath(sessionID))
 	if err != nil {
-		return err
+		return nil
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
+	var msgs []Message
+	if err := json.Unmarshal(data, &msgs); err != nil {
+		return nil
 	}
-	defer resp.Body.Close()
-
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		var event sseEvent
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
-			continue
-		}
-		select {
-		case ch <- event:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return scanner.Err()
+	return msgs
 }
 
-// startSSE runs readSSE in a goroutine and reconnects on failure.
-func startSSE(ctx context.Context, baseURL, sessionID string, ch chan<- sseEvent) {
-	go func() {
-		for {
-			err := readSSE(ctx, baseURL, sessionID, ch)
-			if ctx.Err() != nil {
-				return
-			}
-			if err != nil {
-				log.Printf("SSE error: %v — reconnecting in 5s", err)
-			}
-			select {
-			case <-time.After(5 * time.Second):
-			case <-ctx.Done():
-				return
-			}
+func saveHistory(sessionID string, msgs []Message) {
+	p := historyPath(sessionID)
+	os.MkdirAll(filepath.Dir(p), 0755)
+	data, _ := json.MarshalIndent(msgs, "", "  ")
+	os.WriteFile(p, data, 0644)
+}
+
+func deleteHistory(sessionID string) {
+	os.Remove(historyPath(sessionID))
+}
+
+func printHistory(msgs []Message, count int) {
+	var chat []Message
+	for _, m := range msgs {
+		if (m.Role == "user" || m.Role == "assistant") && m.Content != "" {
+			chat = append(chat, m)
 		}
-	}()
-}
-
-func postMessage(baseURL, sessionID, author, message string) error {
-	url := fmt.Sprintf("%s/hennos/conversation/%s/message", baseURL, sessionID)
-	body, _ := json.Marshal(map[string]string{"message": message, "author": author})
-	resp, err := http.Post(url, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("server %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
-	}
-	return nil
-}
-
-func fetchHistory(baseURL, sessionID string) ([]historyMessage, error) {
-	url := fmt.Sprintf("%s/hennos/conversation/%s", baseURL, sessionID)
-	resp, err := http.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("server %d", resp.StatusCode)
-	}
-	var msgs []historyMessage
-	if err := json.NewDecoder(resp.Body).Decode(&msgs); err != nil {
-		return nil, err
-	}
-	return msgs, nil
-}
-
-func printHistory(msgs []historyMessage, count int) {
-	start := len(msgs) - count
+	start := len(chat) - count
 	if start < 0 {
 		start = 0
 	}
-	if start >= len(msgs) {
+	if start >= len(chat) {
 		return
 	}
 	fmt.Println("--- Recent history ---")
-	for _, m := range msgs[start:] {
+	for _, m := range chat[start:] {
 		if m.Role == "user" {
 			fmt.Printf("%s> %s%s\n", colorGreen, m.Content, colorReset)
 		} else {
@@ -214,22 +144,38 @@ func printHistory(msgs []historyMessage, count int) {
 	fmt.Println()
 }
 
-func deleteSession(baseURL, sessionID string) {
-	url := fmt.Sprintf("%s/hennos/conversation/%s", baseURL, sessionID)
-	req, err := http.NewRequest(http.MethodDelete, url, nil)
-	if err != nil {
-		return
+func systemPrompt(cfg *Config, cwd string) Message {
+	toolsLine := "You do not have any tools available right now, so answer from your own knowledge."
+	if cfg.BraveAPIKey != "" {
+		toolsLine = "You have a web_search tool available (backed by Brave Search). Use it when a question needs " +
+			"current or external information, and prefer the smallest number of searches that answers the question."
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err == nil {
-		resp.Body.Close()
-	}
+	return Message{Role: "system", Content: fmt.Sprintf(
+		"You are a helpful AI assistant running as a local command-line agent. "+
+			"The user's name is %s. The current working directory is %s. "+
+			"%s Always reply with a direct, plain-text answer for the user — never output your internal "+
+			"reasoning or a raw JSON object as your final response.",
+		cfg.Author, cwd, toolsLine,
+	)}
 }
 
 func main() {
-	urlFlag := flag.String("url", "", "Hennos base URL (default: "+defaultBaseURL+")")
+	urlFlag := flag.String("url", "", "Hennos API URL (default: "+defaultBaseURL+")")
 	authorFlag := flag.String("author", "", "Your display name (default: current OS username)")
+	keyFlag := flag.String("key", "", "API key (Bearer token)")
+	modelFlag := flag.String("model", "", "Model name (default: "+defaultModel+")")
+	braveKeyFlag := flag.String("brave-key", "", "Brave Search API key, enables the web_search tool")
+	promptFlag := flag.String("p", "", "Run a single prompt in non-interactive mode and print the response")
+	promptLongFlag := flag.String("prompt", "", "Alias for -p")
 	flag.Parse()
+
+	prompt := *promptFlag
+	if prompt == "" {
+		prompt = *promptLongFlag
+	}
+	if prompt == "" && flag.NArg() > 0 {
+		prompt = strings.Join(flag.Args(), " ")
+	}
 
 	cfg := loadConfig()
 
@@ -239,35 +185,54 @@ func main() {
 	if *authorFlag != "" {
 		cfg.Author = *authorFlag
 	}
+	if *keyFlag != "" {
+		cfg.APIKey = *keyFlag
+	}
+	if *modelFlag != "" {
+		cfg.Model = *modelFlag
+	}
+	if *braveKeyFlag != "" {
+		cfg.BraveAPIKey = *braveKeyFlag
+	}
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = defaultBaseURL
 	}
 	if cfg.Author == "" {
 		cfg.Author = osUsername()
 	}
+	if cfg.Model == "" {
+		cfg.Model = defaultModel
+	}
+	if cfg.APIKey == "" {
+		cfg.APIKey = os.Getenv("HENNOS_API_KEY")
+	}
 	if cfg.SessionID == "" {
 		cfg.SessionID = newUUID()
 	}
 	saveConfig(cfg)
 
-	var (
-		sseCancel context.CancelFunc
-		msgChan   chan sseEvent
-	)
-
-	startSession := func() {
-		msgChan = make(chan sseEvent, 16)
-		var ctx context.Context
-		ctx, sseCancel = context.WithCancel(context.Background())
-		startSSE(ctx, cfg.BaseURL, cfg.SessionID, msgChan)
+	cwd, err := os.Getwd()
+	if err != nil {
+		cwd = "."
 	}
-	startSession()
 
-	if history, err := fetchHistory(cfg.BaseURL, cfg.SessionID); err == nil && len(history) > 0 {
-		printHistory(history, 4)
+	tools := webSearchTools(cfg.BraveAPIKey)
+
+	if prompt != "" {
+		runOnce(cfg, cwd, prompt, tools)
+		return
 	}
 
 	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	messages := loadHistory(cfg.SessionID)
+	if len(messages) == 0 {
+		messages = []Message{systemPrompt(cfg, cwd)}
+	} else {
+		printHistory(messages, 8)
+	}
+
 	for {
 		fmt.Print(colorGreen + "> " + colorReset)
 		if !scanner.Scan() {
@@ -282,22 +247,32 @@ func main() {
 			parts := strings.Fields(input)
 			switch strings.ToLower(parts[0]) {
 			case "/quit", "/exit":
-				sseCancel()
 				fmt.Println("Goodbye!")
 				return
 			case "/reset":
-				fmt.Print("Resetting session...")
-				deleteSession(cfg.BaseURL, cfg.SessionID)
-				sseCancel()
+				deleteHistory(cfg.SessionID)
 				cfg.SessionID = newUUID()
 				saveConfig(cfg)
-				startSession()
-				fmt.Printf(" done.\nNew session: %s\n\n", cfg.SessionID)
+				messages = []Message{systemPrompt(cfg, cwd)}
+				fmt.Printf("Started new session: %s\n\n", cfg.SessionID)
 			case "/session":
 				fmt.Printf("Session: %s\n", cfg.SessionID)
+			case "/model":
+				fmt.Printf("Model: %s (%s)\n", cfg.Model, cfg.BaseURL)
+			case "/tools":
+				if len(tools) == 0 {
+					fmt.Println("No tools available — set a Brave Search API key (--brave-key or braveApiKey in config.json) to enable web_search.")
+				} else {
+					fmt.Println("Available tools:")
+					for _, t := range tools {
+						fmt.Printf("  %s — %s\n", t.Def.Function.Name, t.Def.Function.Description)
+					}
+				}
 			case "/help":
 				fmt.Println("  /reset    start a new conversation")
 				fmt.Println("  /session  print the current session ID")
+				fmt.Println("  /model    print the current model and API base URL")
+				fmt.Println("  /tools    list available tools")
 				fmt.Println("  /quit     exit")
 			default:
 				fmt.Printf("Unknown command %q — type /help for a list.\n", parts[0])
@@ -305,40 +280,39 @@ func main() {
 			continue
 		}
 
-		if err := postMessage(cfg.BaseURL, cfg.SessionID, cfg.Author, input); err != nil {
-			fmt.Printf("Error: %v\n", err)
+		messages = append(messages, Message{Role: "user", Content: input})
+
+		fmt.Println()
+		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+		result, err := runAgent(ctx, cfg, messages, tools, false)
+		cancel()
+		fmt.Println()
+
+		if err != nil {
+			messages = messages[:len(messages)-1]
+			fmt.Printf("%sError: %v%s\n\n", colorYellow, err, colorReset)
 			continue
 		}
 
-		fmt.Println()
-	waitLoop:
-		for {
-			select {
-			case event := <-msgChan:
-				if event.Artifact != nil {
-					localName := filepath.Base(event.Artifact.FilePath)
-
-					desc := event.Artifact.Description
-					if desc == "" {
-						desc = event.Artifact.MimeType
-					}
-					fmt.Printf("%s[artifact saved: %s — %s]%s\n", colorYellow, localName, desc, colorReset)
-					continue
-				}
-				if event.Status != nil {
-					fmt.Printf("%s[%s]%s\n", colorYellow, event.Status.Type, colorReset)
-					continue
-				}
-				if event.Role == "assistant" && event.Content != "" {
-					fmt.Printf("%s%s%s\n\n", colorCyan, event.Content, colorReset)
-					break waitLoop
-				}
-			case <-time.After(90 * time.Second):
-				fmt.Println("[No response — the server may be busy.]")
-				break waitLoop
-			}
-		}
+		messages = result
+		saveHistory(cfg.SessionID, messages)
 	}
+}
 
-	sseCancel()
+// runOnce handles non-interactive invocation (-p/--prompt or a positional
+// argument): it sends a single prompt, prints the plain-text response, and
+// exits without touching session history.
+func runOnce(cfg *Config, cwd, prompt string, tools []Tool) {
+	messages := []Message{systemPrompt(cfg, cwd), {Role: "user", Content: prompt}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	_, err := runAgent(ctx, cfg, messages, tools, true)
+	fmt.Println()
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
 }
